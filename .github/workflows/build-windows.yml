@@ -1,0 +1,34 @@
+name: Build NIGHTSHOT (Windows VST3)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Clone JUCE (if not present)
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "JUCE/CMakeLists.txt")) {
+            git clone --depth 1 --branch 8.0.4 https://github.com/juce-framework/JUCE.git JUCE
+          }
+
+      - name: Configure
+        run: cmake -B build -G "Visual Studio 17 2022" -A x64
+
+      - name: Build Release
+        run: cmake --build build --config Release --target NIGHTSHOT_VST3
+
+      - name: Upload VST3
+        uses: actions/upload-artifact@v4
+        with:
+          name: NIGHTSHOT-Windows-VST3
+          path: build/NIGHTSHOT_artefacts/Release/VST3/NIGHTSHOT.vst3
+          if-no-files-found: error
