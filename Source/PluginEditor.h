@@ -13,7 +13,8 @@ public:
                                bool shouldDrawButtonAsHighlighted, bool shouldDrawButtonAsDown) override;
 };
 
-class NightshotAudioProcessorEditor : public juce::AudioProcessorEditor
+class NightshotAudioProcessorEditor : public juce::AudioProcessorEditor,
+                                      private juce::Timer
 {
 public:
     explicit NightshotAudioProcessorEditor (NightshotAudioProcessor&);
@@ -22,6 +23,9 @@ public:
     void resized() override;
 
 private:
+    void timerCallback() override;
+    void showPreset (int index);
+
     NightshotAudioProcessor& processor;
     NightshotLookAndFeel lnf;
 
@@ -31,10 +35,24 @@ private:
         juce::Label label;
         std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> attachment;
     };
-    std::array<Knob, 5> macroKnobs;
+    std::array<Knob, 6> macroKnobs;   // 5 used
+    std::array<Knob, 6> toneKnobs;
+    std::array<Knob, 6> modKnobs;
     std::array<Knob, 6> fxKnobs;
-    std::array<juce::TextButton, 6> presetButtons;
+    std::array<juce::TextButton, NightshotAudioProcessor::numPresets> presetButtons;
+    void layoutKnobRow (std::array<Knob, 6>& knobs, int count,
+                        juce::Rectangle<int> area, int knobSize);
 
-    void setupKnob (Knob& knob, const char* paramId, const char* name);
+    juce::TextButton prevPresetButton { "<" };
+    juce::TextButton nextPresetButton { ">" };
+    juce::TextButton randomButton { "RANDOM" };
+    juce::Label presetNameLabel;
+    int currentPreset = 0;
+
+    // Meter display values with decay (editor-side smoothing)
+    float dispIn = 0.0f, dispOut = 0.0f;
+    juce::Rectangle<int> meterArea;
+
+    void setupKnob (Knob& knob, const char* paramId, const char* name, bool orangeAccent);
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (NightshotAudioProcessorEditor)
 };

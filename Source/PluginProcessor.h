@@ -17,7 +17,7 @@ public:
     juce::AudioProcessorEditor* createEditor() override;
     bool hasEditor() const override { return true; }
 
-    const juce::String getName() const override { return "NIGHTSHOT"; }
+    const juce::String getName() const override { return "VENOM"; }
     bool acceptsMidi() const override { return false; }
     bool producesMidi() const override { return false; }
     bool isMidiEffect() const override { return false; }
@@ -35,6 +35,14 @@ public:
     juce::AudioProcessorValueTreeState apvts;
     static juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
     void applyPreset (int index);
+    void randomize();
+
+    static constexpr int numPresets = 10;
+    static const char* presetName (int index);
+
+    // Peak levels for the editor meters (0..1+, written by processBlock)
+    std::atomic<float> meterIn  { 0.0f };
+    std::atomic<float> meterOut { 0.0f };
 
 private:
     std::atomic<float>* pDark = nullptr;
@@ -48,6 +56,18 @@ private:
     std::atomic<float>* pBuildup = nullptr;
     std::atomic<float>* pReverse = nullptr;
     std::atomic<float>* pChop = nullptr;
+    std::atomic<float>* pFilter = nullptr;
+    std::atomic<float>* pDrive = nullptr;
+    std::atomic<float>* pWidth = nullptr;
+    std::atomic<float>* pGate = nullptr;
+    std::atomic<float>* pPitch = nullptr;
+    std::atomic<float>* pFreeze = nullptr;
+    std::atomic<float>* pTremolo = nullptr;
+    std::atomic<float>* pPhaser = nullptr;
+    std::atomic<float>* pSub = nullptr;
+    std::atomic<float>* pAir = nullptr;
+    std::atomic<float>* pPunch = nullptr;
+    std::atomic<float>* pGlue = nullptr;
 
     double sr = 44100.0;
 
@@ -85,6 +105,37 @@ private:
     // Bitcrush sample-hold
     std::array<float, 2> holdSample { 0.0f, 0.0f };
     int holdCounter = 0;
+
+    // ---- v0.2 production FX state ----
+    // Filter (2 cascaded one-poles)
+    std::array<float, 2> filtLp1 { 0.0f, 0.0f };
+    std::array<float, 2> filtLp2 { 0.0f, 0.0f };
+    // Sub weight / air
+    std::array<float, 2> subWeightLp { 0.0f, 0.0f };
+    std::array<float, 2> airLp { 0.0f, 0.0f };
+    // Punch transient followers
+    std::array<float, 2> punchFast { 0.0f, 0.0f };
+    std::array<float, 2> punchSlow { 0.0f, 0.0f };
+    // Glue compressor envelope (stereo linked)
+    float glueEnv = 0.0f;
+    // Gate / tremolo phase (free-running fallback when host gives no PPQ)
+    double gatePhase = 0.0;    // in beats
+    double tremPhase = 0.0;    // in cycles
+    float gateEnv = 1.0f;
+    // Phaser: 4 first-order allpasses per channel + feedback
+    std::array<std::array<float, 4>, 2> phaserX {};
+    std::array<std::array<float, 4>, 2> phaserY {};
+    std::array<float, 2> phaserFb { 0.0f, 0.0f };
+    double phaserPhase = 0.0;  // in cycles
+    // Pitch grains (2 crossfaded grains reading the capture buffer)
+    std::array<double, 2> pitchPhase { 0.0, 0.5 };
+    std::array<double, 2> pitchStart { 0.0, 0.0 };
+    float pitchBlend = 0.0f;
+    // Freeze loop
+    bool freezeOn = false;
+    double freezeStart = 0.0;
+    int freezeLen = 11025;
+    int freezeCounter = 0;
 
     float readCapture (int ch, double pos) const;
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (NightshotAudioProcessor)

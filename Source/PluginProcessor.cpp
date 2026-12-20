@@ -26,6 +26,18 @@ juce::AudioProcessorValueTreeState::ParameterLayout NightshotAudioProcessor::cre
     add ("buildup", "Build-Up", 0.00f);
     add ("reverse", "Reverse",  0.00f);
     add ("chop",    "Chop",     0.00f);
+    add ("filter",  "Filter",   0.50f);
+    add ("drive",   "Drive",    0.15f);
+    add ("width",   "Width",    0.50f);
+    add ("gate",    "Gate",     0.00f);
+    add ("pitch",   "Pitch",    0.50f);
+    add ("freeze",  "Freeze",   0.00f);
+    add ("tremolo", "Tremolo",  0.00f);
+    add ("phaser",  "Phaser",   0.00f);
+    add ("sub",     "Sub",      0.20f);
+    add ("air",     "Air",      0.15f);
+    add ("punch",   "Punch",    0.20f);
+    add ("glue",    "Glue",     0.25f);
     return { params.begin(), params.end() };
 }
 
@@ -33,7 +45,7 @@ NightshotAudioProcessor::NightshotAudioProcessor()
     : AudioProcessor (BusesProperties()
                           .withInput  ("Input",  juce::AudioChannelSet::stereo(), true)
                           .withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
-      apvts (*this, nullptr, "NIGHTSHOT", createParameterLayout())
+      apvts (*this, nullptr, "VENOM", createParameterLayout())
 {
     pDark    = apvts.getRawParameterValue ("dark");
     pSpeed   = apvts.getRawParameterValue ("speed");
@@ -46,6 +58,24 @@ NightshotAudioProcessor::NightshotAudioProcessor()
     pBuildup = apvts.getRawParameterValue ("buildup");
     pReverse = apvts.getRawParameterValue ("reverse");
     pChop    = apvts.getRawParameterValue ("chop");
+    pFilter  = apvts.getRawParameterValue ("filter");
+    pDrive   = apvts.getRawParameterValue ("drive");
+    pWidth   = apvts.getRawParameterValue ("width");
+    pGate    = apvts.getRawParameterValue ("gate");
+    pPitch   = apvts.getRawParameterValue ("pitch");
+    pFreeze  = apvts.getRawParameterValue ("freeze");
+    pTremolo = apvts.getRawParameterValue ("tremolo");
+    pPhaser  = apvts.getRawParameterValue ("phaser");
+    pSub     = apvts.getRawParameterValue ("sub");
+    pAir     = apvts.getRawParameterValue ("air");
+    pPunch   = apvts.getRawParameterValue ("punch");
+    pGlue    = apvts.getRawParameterValue ("glue");
+
+    // Allocate buffers up front: some hosts (plugin scanners / verification)
+    // may call processBlock before prepareToPlay. Without this the capture,
+    // delay and reverb buffers are empty and the first block can crash/hang
+    // the host. prepareToPlay() will re-allocate at the real sample rate.
+    prepareToPlay (44100.0, 512);
 }
 
 bool NightshotAudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
@@ -86,6 +116,14 @@ void NightshotAudioProcessor::prepareToPlay (double sampleRate, int)
     }
     darkLp = { 0.0f, 0.0f }; subLp = { 0.0f, 0.0f }; hpLp = { 0.0f, 0.0f };
     holdSample = { 0.0f, 0.0f }; holdCounter = 0;
+    filtLp1 = { 0.0f, 0.0f }; filtLp2 = { 0.0f, 0.0f };
+    subWeightLp = { 0.0f, 0.0f }; airLp = { 0.0f, 0.0f };
+    punchFast = { 0.0f, 0.0f }; punchSlow = { 0.0f, 0.0f };
+    glueEnv = 0.0f; gatePhase = 0.0; tremPhase = 0.0; gateEnv = 1.0f;
+    phaserX = {}; phaserY = {}; phaserFb = { 0.0f, 0.0f }; phaserPhase = 0.0;
+    pitchPhase = { 0.0, 0.5 }; pitchStart = { 0.0, 0.0 }; pitchBlend = 0.0f;
+    freezeOn = false; freezeCounter = 0;
+    meterIn.store (0.0f); meterOut.store (0.0f);
 }
 
 float NightshotAudioProcessor::readCapture (int ch, double pos) const
@@ -104,6 +142,10 @@ void NightshotAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, ju
     juce::ScopedNoDenormals noDenormals;
     const int numSamples = buffer.getNumSamples();
     if (buffer.getNumChannels() < 2) return;
+    // Safety net if a host ever processes before prepareToPlay().
+    if (capture[0].empty() || capture[1].empty()
+        || delayBuf[0].empty() || delayBuf[1].empty())
+        return;
 
     const float dark    = pDark->load();
     const float speed   = pSpeed->load();
@@ -116,6 +158,18 @@ void NightshotAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, ju
     const float buildup = pBuildup->load();
     const float reverseA= pReverse->load();
     const float chop    = pChop->load();
+    const float filter  = pFilter->load();
+    const float driveA  = pDrive->load();
+    const float width   = pWidth->load();
+    const float gate    = pGate->load();
+    const float pitch   = pPitch->load();
+    const float freeze  = pFreeze->load();
+    const float tremolo = pTremolo->load();
+    const float phaser  = pPhaser->load();
+    const float subA    = pSub->load();
+    const float air     = pAir->load();
+    const float punch   = pPunch->load();
+    const float glue    = pGlue->load();
 
     double bpm = 140.0;
     double ppq = -1.0;
@@ -154,6 +208,24 @@ void NightshotAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, ju
     const float crushBits = 16.0f - hard * 10.0f;          // 16 -> 6 bits
     const float crushSteps = std::pow (2.0f, crushBits);
     const int holdLen = 1 + (int) (hard * hard * 24.0f);   // sample-rate reduction
+
+    // ---- v0.2 coefficients ----
+    // FILTER: centre neutral, left = lowpass sweep, right = highpass sweep
+    const float filtAmt = std::abs (filter - 0.5f) * 2.0f;
+    const double filtCut = (filter < 0.5f)
+        ? 18000.0 * std::pow (250.0 / 18000.0, filtAmt)
+        : 30.0 * std::pow (3000.0 / 30.0, filtAmt);
+    const float filtCoef = (float) (1.0 - std::exp (-2.0 * juce::MathConstants<double>::pi * filtCut / sr));
+    const float subWeightCoef = (float) (1.0 - std::exp (-2.0 * juce::MathConstants<double>::pi * 90.0 / sr));
+    const float airCoef = (float) (1.0 - std::exp (-2.0 * juce::MathConstants<double>::pi * 6000.0 / sr));
+    const float punchFastCoef = (float) (1.0 - std::exp (-1.0 / (0.001 * sr)));
+    const float punchSlowCoef = (float) (1.0 - std::exp (-1.0 / (0.080 * sr)));
+    // PITCH: -12..+12 semitones, granular
+    const double pitchSemi = (pitch - 0.5) * 24.0;
+    const double pitchRate = std::pow (2.0, pitchSemi / 12.0);
+    const int grainLen = juce::jmax (1024, (int) (sr * 0.09));
+    const float pitchTarget = (std::abs (pitchSemi) > 0.05) ? 1.0f : 0.0f;
+    float blockPeakIn = 0.0f, blockPeakOut = 0.0f;
 
     auto* inL = buffer.getReadPointer (0);
     auto* inR = buffer.getReadPointer (1);
@@ -238,6 +310,55 @@ void NightshotAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, ju
         for (int ch = 0; ch < 2; ++ch)
             wet[ch] = dry[ch] * (1.0f - sliceAmount) + sliceOut[ch] * sliceAmount;
 
+        // ---- PITCH: two crossfaded grains from the capture buffer ----
+        pitchBlend += 0.002f * (pitchTarget - pitchBlend);
+        if (pitchBlend > 0.001f)
+        {
+            float pitched[2] = { 0.0f, 0.0f };
+            for (int gr = 0; gr < 2; ++gr)
+            {
+                double& phase = pitchPhase[(size_t) gr];
+                if (phase >= 1.0)
+                {
+                    phase -= 1.0;
+                    pitchStart[(size_t) gr] = (double) writePos - grainLen;
+                }
+                float win = (float) std::sin (juce::MathConstants<double>::pi * phase);
+                win *= win; // Hann-ish
+                double pos = pitchStart[(size_t) gr] + phase * grainLen * pitchRate;
+                for (int ch = 0; ch < 2; ++ch)
+                    pitched[ch] += readCapture (ch, pos) * win;
+                phase += 1.0 / grainLen;
+            }
+            for (int ch = 0; ch < 2; ++ch)
+                wet[ch] = wet[ch] * (1.0f - pitchBlend) + pitched[ch] * pitchBlend;
+        }
+
+        // ---- FREEZE: loop the last half-beat, blend by knob ----
+        if (freeze > 0.01f)
+        {
+            if (! freezeOn)
+            {
+                freezeOn = true;
+                freezeLen = juce::jmax (1024, (int) (beatSamples * 0.5));
+                freezeStart = (double) writePos - freezeLen;
+                freezeCounter = 0;
+            }
+            float env = 1.0f;
+            const int fade = 256;
+            if (freezeCounter < fade) env = (float) freezeCounter / (float) fade;
+            if (freezeLen - freezeCounter < fade)
+                env = juce::jmin (env, (float) (freezeLen - freezeCounter) / (float) fade);
+            for (int ch = 0; ch < 2; ++ch)
+            {
+                float fz = readCapture (ch, freezeStart + freezeCounter) * env;
+                wet[ch] = wet[ch] * (1.0f - freeze) + fz * freeze;
+            }
+            if (++freezeCounter >= freezeLen) freezeCounter = 0;
+        }
+        else
+            freezeOn = false;
+
         // ---- BUILD-UP highpass sweep + gain rise ----
         if (buildup > 0.01f)
         {
@@ -263,6 +384,53 @@ void NightshotAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, ju
                 float darkened = darkLp[(size_t) ch] + subLp[(size_t) ch] * 0.5f * dark;
                 darkened = std::tanh (darkened * (1.0f + dark * 1.5f));
                 wet[ch] = wet[ch] * (1.0f - dark * 0.85f) + darkened * dark * 0.85f;
+            }
+        }
+
+        // ---- FILTER: DJ-style, left lowpass / right highpass ----
+        if (filtAmt > 0.01f)
+        {
+            for (int ch = 0; ch < 2; ++ch)
+            {
+                filtLp1[(size_t) ch] += filtCoef * (wet[ch] - filtLp1[(size_t) ch]);
+                filtLp2[(size_t) ch] += filtCoef * (filtLp1[(size_t) ch] - filtLp2[(size_t) ch]);
+                float filtered = (filter < 0.5f) ? filtLp2[(size_t) ch]
+                                                 : wet[ch] - filtLp2[(size_t) ch];
+                wet[ch] = wet[ch] * (1.0f - filtAmt) + filtered * filtAmt;
+            }
+        }
+
+        // ---- DRIVE: warm saturation ----
+        if (driveA > 0.001f)
+        {
+            const float dGain = 1.0f + driveA * 6.0f;
+            const float norm = std::tanh (dGain * 0.8f);
+            for (int ch = 0; ch < 2; ++ch)
+                wet[ch] = wet[ch] * (1.0f - driveA)
+                        + std::tanh (wet[ch] * dGain) / norm * 0.8f * driveA;
+        }
+
+        // ---- SUB weight + AIR brightness + PUNCH transients ----
+        for (int ch = 0; ch < 2; ++ch)
+        {
+            if (subA > 0.001f)
+            {
+                subWeightLp[(size_t) ch] += subWeightCoef * (wet[ch] - subWeightLp[(size_t) ch]);
+                wet[ch] += subWeightLp[(size_t) ch] * subA * 1.1f;
+            }
+            if (air > 0.001f)
+            {
+                airLp[(size_t) ch] += airCoef * (wet[ch] - airLp[(size_t) ch]);
+                wet[ch] += (wet[ch] - airLp[(size_t) ch]) * air * 0.9f;
+            }
+            if (punch > 0.001f)
+            {
+                float a = std::abs (wet[ch]);
+                punchFast[(size_t) ch] += punchFastCoef * (a - punchFast[(size_t) ch]);
+                punchSlow[(size_t) ch] += punchSlowCoef * (a - punchSlow[(size_t) ch]);
+                float transient = juce::jlimit (0.0f, 1.0f,
+                    (punchFast[(size_t) ch] - punchSlow[(size_t) ch]) * 5.0f);
+                wet[ch] *= 1.0f + punch * transient * 0.9f;
             }
         }
 
@@ -328,34 +496,172 @@ void NightshotAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, ju
             }
         }
 
+        // ---- PHASER: 4 allpasses, tempo-synced LFO sweep ----
+        if (phaser > 0.001f)
+        {
+            double lfo = 0.5 + 0.5 * std::sin (2.0 * juce::MathConstants<double>::pi * phaserPhase);
+            double f = 300.0 * std::pow (1800.0 / 300.0, lfo);
+            double t = std::tan (juce::MathConstants<double>::pi * f / sr);
+            float apCoef = (float) ((t - 1.0) / (t + 1.0));
+            for (int ch = 0; ch < 2; ++ch)
+            {
+                float x = wet[ch] + phaserFb[(size_t) ch] * 0.45f * phaser;
+                for (int i = 0; i < 4; ++i)
+                {
+                    float y = apCoef * x + phaserX[(size_t) ch][(size_t) i]
+                            - apCoef * phaserY[(size_t) ch][(size_t) i];
+                    phaserX[(size_t) ch][(size_t) i] = x;
+                    phaserY[(size_t) ch][(size_t) i] = y;
+                    x = y;
+                }
+                phaserFb[(size_t) ch] = x;
+                wet[ch] += x * phaser * 0.7f;
+            }
+        }
+        phaserPhase += 0.5 / beatSamples; // half-note cycle
+        if (phaserPhase >= 1.0) phaserPhase -= 1.0;
+
+        // ---- TREMOLO: tempo-synced (8th notes), slight stereo offset ----
+        if (tremolo > 0.001f)
+        {
+            for (int ch = 0; ch < 2; ++ch)
+            {
+                double ph = tremPhase + (ch == 1 ? 0.125 : 0.0);
+                float shape = 0.5f + 0.5f * (float) std::sin (2.0 * juce::MathConstants<double>::pi * ph);
+                wet[ch] *= 1.0f - tremolo * shape;
+            }
+        }
+        tremPhase += 2.0 / beatSamples; // 2 cycles per beat = 8ths
+        if (tremPhase >= 1.0) tremPhase -= 1.0;
+
+        // ---- GATE: 16th-note trance pattern ----
+        if (gate > 0.001f)
+        {
+            static const float pattern[16] = { 1,0,1,1, 0,1,0,1, 1,0,1,0, 1,1,0,0 };
+            double beats = (ppq >= 0.0) ? ppq : gatePhase;
+            int step = ((int) std::floor (beats * 4.0)) & 15;
+            float target = pattern[step];
+            float coef = (target > gateEnv) ? 0.02f : 0.002f;
+            gateEnv += coef * (target - gateEnv);
+            float g = 1.0f - gate * (1.0f - gateEnv);
+            wet[0] *= g; wet[1] *= g;
+        }
+        gatePhase += 1.0 / beatSamples;
+
+        // ---- WIDTH: mid/side, centre = normal stereo ----
+        if (std::abs (width - 0.5f) > 0.001f)
+        {
+            float mid  = 0.5f * (wet[0] + wet[1]);
+            float side = 0.5f * (wet[0] - wet[1]) * (width * 2.0f);
+            wet[0] = mid + side;
+            wet[1] = mid - side;
+        }
+
+        // ---- GLUE: soft-knee compression + makeup drive ----
+        if (glue > 0.001f)
+        {
+            float peak = juce::jmax (std::abs (wet[0]), std::abs (wet[1]));
+            float envCoef = (peak > glueEnv) ? 0.01f : 0.0005f;
+            glueEnv += envCoef * (peak - glueEnv);
+            float thresh = 0.85f - glue * 0.55f;
+            float gain = 1.0f;
+            if (glueEnv > thresh)
+                gain = thresh + (glueEnv - thresh) * (1.0f - glue * 0.75f);
+            gain = (glueEnv > 0.0001f) ? gain / glueEnv : 1.0f;
+            float makeup = 1.0f + glue * 0.8f;
+            for (int ch = 0; ch < 2; ++ch)
+                wet[ch] = std::tanh (wet[ch] * gain * makeup);
+        }
+
         // ---- MIX + soft limiter ----
         for (int ch = 0; ch < 2; ++ch)
         {
             float out = dry[ch] * (1.0f - mix) + wet[ch] * mix;
             out = std::tanh (out * 1.1f) / std::tanh (1.1f);
-            (ch == 0 ? outL : outR)[n] = juce::jlimit (-1.0f, 1.0f, out);
+            out = juce::jlimit (-1.0f, 1.0f, out);
+            (ch == 0 ? outL : outR)[n] = out;
+            blockPeakIn  = juce::jmax (blockPeakIn,  std::abs (dry[ch]));
+            blockPeakOut = juce::jmax (blockPeakOut, std::abs (out));
         }
 
         writePos = (writePos + 1) % bufSize;
     }
+
+    meterIn.store (blockPeakIn);
+    meterOut.store (blockPeakOut);
+}
+
+const char* NightshotAudioProcessor::presetName (int index)
+{
+    static const char* names[numPresets] = {
+        "Dark Trap", "Half Time", "Chaos", "Build-Up Drop", "Reverse Void",
+        "Hard 808", "Underwater", "Rage", "Vintage", "Space"
+    };
+    return (index >= 0 && index < numPresets) ? names[index] : "";
 }
 
 void NightshotAudioProcessor::applyPreset (int index)
 {
-    // dark, speed, chaos, hard, mix, delay, reverb, stutter, buildup, reverse, chop
-    static const float presets[6][11] = {
-        { 0.75f, 0.50f, 0.00f, 0.30f, 0.85f, 0.15f, 0.35f, 0.00f, 0.00f, 0.00f, 0.00f }, // Dark Trap
-        { 0.45f, 0.00f, 0.00f, 0.20f, 0.90f, 0.00f, 0.20f, 0.55f, 0.00f, 0.00f, 0.00f }, // Half Time
-        { 0.35f, 0.55f, 0.90f, 0.45f, 0.90f, 0.25f, 0.20f, 0.40f, 0.00f, 0.35f, 0.60f }, // Chaos
-        { 0.25f, 0.50f, 0.10f, 0.35f, 0.95f, 0.20f, 0.25f, 0.30f, 0.95f, 0.00f, 0.00f }, // Build-Up Drop
-        { 0.65f, 0.40f, 0.20f, 0.15f, 0.90f, 0.35f, 0.70f, 0.00f, 0.00f, 0.95f, 0.00f }, // Reverse Void
-        { 0.40f, 0.50f, 0.00f, 0.95f, 0.85f, 0.00f, 0.10f, 0.00f, 0.00f, 0.00f, 0.00f }, // Hard 808
+    // dark speed chaos hard mix | delay reverb stutter buildup reverse chop |
+    // filter drive width gate pitch freeze | tremolo phaser sub air punch glue
+    static const float presets[numPresets][23] = {
+        { .75f,.50f,.00f,.30f,.85f, .15f,.35f,.00f,.00f,.00f,.00f, .50f,.25f,.55f,.00f,.50f,.00f, .00f,.00f,.45f,.10f,.30f,.40f }, // Dark Trap
+        { .45f,.00f,.00f,.20f,.90f, .00f,.20f,.55f,.00f,.00f,.00f, .45f,.15f,.50f,.00f,.50f,.00f, .25f,.00f,.35f,.10f,.20f,.30f }, // Half Time
+        { .35f,.55f,.90f,.45f,.90f, .25f,.20f,.40f,.00f,.35f,.60f, .50f,.35f,.70f,.35f,.50f,.00f, .30f,.40f,.30f,.30f,.40f,.35f }, // Chaos
+        { .25f,.50f,.10f,.35f,.95f, .20f,.25f,.30f,.95f,.00f,.00f, .65f,.30f,.60f,.45f,.50f,.00f, .55f,.25f,.25f,.45f,.50f,.45f }, // Build-Up Drop
+        { .65f,.40f,.20f,.15f,.90f, .35f,.70f,.00f,.00f,.95f,.00f, .40f,.10f,.75f,.00f,.42f,.30f, .20f,.55f,.40f,.20f,.10f,.30f }, // Reverse Void
+        { .40f,.50f,.00f,.95f,.85f, .00f,.10f,.00f,.00f,.00f,.00f, .50f,.55f,.45f,.00f,.50f,.00f, .00f,.00f,.80f,.15f,.70f,.60f }, // Hard 808
+        { .90f,.42f,.00f,.05f,.90f, .30f,.55f,.00f,.00f,.20f,.00f, .18f,.05f,.65f,.00f,.46f,.25f, .45f,.65f,.55f,.00f,.05f,.35f }, // Underwater
+        { .30f,.55f,.45f,.85f,.95f, .10f,.15f,.35f,.00f,.00f,.45f, .60f,.80f,.70f,.55f,.54f,.00f, .65f,.30f,.60f,.50f,.80f,.70f }, // Rage
+        { .55f,.48f,.00f,.35f,.80f, .25f,.30f,.00f,.00f,.00f,.00f, .35f,.45f,.35f,.00f,.50f,.00f, .35f,.45f,.40f,.05f,.25f,.55f }, // Vintage
+        { .50f,.45f,.15f,.05f,.90f, .55f,.85f,.00f,.00f,.40f,.00f, .42f,.05f,.90f,.00f,.50f,.45f, .30f,.70f,.35f,.55f,.10f,.30f }, // Space
     };
-    static const char* ids[11] = { "dark","speed","chaos","hard","mix","delay","reverb","stutter","buildup","reverse","chop" };
-    if (index < 0 || index >= 6) return;
-    for (int i = 0; i < 11; ++i)
+    static const char* ids[23] = { "dark","speed","chaos","hard","mix",
+        "delay","reverb","stutter","buildup","reverse","chop",
+        "filter","drive","width","gate","pitch","freeze",
+        "tremolo","phaser","sub","air","punch","glue" };
+    if (index < 0 || index >= numPresets) return;
+    for (int i = 0; i < 23; ++i)
         if (auto* p = apvts.getParameter (ids[i]))
             p->setValueNotifyingHost (presets[index][i]);
+}
+
+void NightshotAudioProcessor::randomize()
+{
+    auto& r = juce::Random::getSystemRandom();
+    auto set = [this] (const char* id, float v)
+    {
+        if (auto* p = apvts.getParameter (id))
+            p->setValueNotifyingHost (juce::jlimit (0.0f, 1.0f, v));
+    };
+    auto around = [&r] (float centre, float spread)
+    {
+        // centre-biased: average of two uniforms
+        return centre + ((r.nextFloat() + r.nextFloat()) * 0.5f - 0.5f) * 2.0f * spread;
+    };
+    set ("dark",    r.nextFloat() * 0.9f);
+    set ("speed",   around (0.5f, 0.30f));
+    set ("chaos",   r.nextFloat() < 0.5f ? 0.0f : r.nextFloat() * 0.8f);
+    set ("hard",    r.nextFloat() * 0.85f);
+    set ("mix",     0.75f + r.nextFloat() * 0.25f);
+    set ("delay",   r.nextFloat() * 0.6f);
+    set ("reverb",  r.nextFloat() * 0.7f);
+    set ("stutter", r.nextFloat() < 0.6f ? 0.0f : r.nextFloat() * 0.7f);
+    set ("buildup", 0.0f);
+    set ("reverse", r.nextFloat() < 0.6f ? 0.0f : r.nextFloat() * 0.8f);
+    set ("chop",    r.nextFloat() < 0.6f ? 0.0f : r.nextFloat() * 0.7f);
+    set ("filter",  around (0.5f, 0.35f));
+    set ("drive",   r.nextFloat() * 0.7f);
+    set ("width",   around (0.55f, 0.35f));
+    set ("gate",    r.nextFloat() < 0.6f ? 0.0f : r.nextFloat() * 0.8f);
+    set ("pitch",   around (0.5f, 0.22f));
+    set ("freeze",  r.nextFloat() < 0.75f ? 0.0f : r.nextFloat() * 0.6f);
+    set ("tremolo", r.nextFloat() < 0.5f ? 0.0f : r.nextFloat() * 0.8f);
+    set ("phaser",  r.nextFloat() * 0.7f);
+    set ("sub",     r.nextFloat() * 0.8f);
+    set ("air",     r.nextFloat() * 0.6f);
+    set ("punch",   r.nextFloat() * 0.8f);
+    set ("glue",    0.2f + r.nextFloat() * 0.6f);
 }
 
 void NightshotAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
