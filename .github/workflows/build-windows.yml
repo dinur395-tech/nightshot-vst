@@ -1,4 +1,4 @@
-name: Build NIGHTSHOT (Windows VST3)
+name: Build VENOM (Windows VST3)
 
 on:
   workflow_dispatch:
@@ -29,11 +29,20 @@ jobs:
         run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 
       - name: Build Release
-        run: cmake --build build --target NIGHTSHOT_VST3
+        run: cmake --build build --target VENOM_VST3
+
+      # Zip the bundle first so the download contains the VENOM.vst3
+      # folder itself (upload-artifact would otherwise strip it and leave
+      # only Contents/, which FL Studio cannot load as-is).
+      - name: Package VST3
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "build/VENOM_artefacts/Release/VST3/VENOM.vst3" `
+            -DestinationPath "VENOM-Windows-VST3.zip" -Force
 
       - name: Upload VST3
         uses: actions/upload-artifact@v4
         with:
-          name: NIGHTSHOT-Windows-VST3
-          path: build/NIGHTSHOT_artefacts/Release/VST3/NIGHTSHOT.vst3
+          name: VENOM-Windows-VST3
+          path: VENOM-Windows-VST3.zip
           if-no-files-found: error
